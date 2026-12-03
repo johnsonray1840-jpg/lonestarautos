@@ -1,11 +1,20 @@
-// add-sample-vehicles.js - Run this to add sample vehicles to your inventory
+// scripts/seed-vehicles.js - Seeds sample vehicles into the inventory collection
+const path = require('path');
 const mongoose = require('mongoose');
-require('dotenv').config();
+require('dotenv').config({ path: path.join(__dirname, '../.env') });
+
+if (!process.env.MONGODB_URI) {
+  console.error('❌ MONGODB_URI environment variable is required.');
+  process.exit(1);
+}
 
 // Connect to MongoDB
-mongoose.connect(process.env.MONGODB_URI || 'mongodb+srv://<username>:<password>@<cluster>.mongodb.net/lonestarautos?retryWrites=true&w=majority&appName=Cluster0')
+mongoose.connect(process.env.MONGODB_URI)
   .then(() => console.log('✅ Connected to MongoDB'))
-  .catch(err => console.error('❌ Connection error:', err));
+  .catch(err => {
+    console.error('❌ Connection error:', err.message);
+    process.exit(1);
+  });
 
 // Inventory Schema
 const inventorySchema = new mongoose.Schema({

@@ -17,7 +17,11 @@ cloudinary.config({
 });
 
 // MongoDB connection
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb+srv://<username>:<password>@<cluster>.mongodb.net/lonestarautos?retryWrites=true&w=majority';
+const MONGODB_URI = process.env.MONGODB_URI;
+if (!MONGODB_URI) {
+  console.error('❌ MONGODB_URI environment variable is required.');
+  process.exit(1);
+}
 
 // Define Inventory schema (minimal version for migration)
 const inventorySchema = new mongoose.Schema({

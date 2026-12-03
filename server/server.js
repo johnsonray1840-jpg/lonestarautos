@@ -1,6 +1,7 @@
 /**
- * LONESTAR AUTOS - MAIN SERVER
- * Vehicle Dealership with Inventory Management, Shipment Tracking, and Reservation System
+ * Lonestar Autos — Main Application Server
+ * Vehicle dealership platform with inventory management, real-time shipment tracking,
+ * reservations, payments, financing, and compliance workflows.
  */
 
 const express = require('express');
@@ -10,60 +11,72 @@ const dotenv = require('dotenv');
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
-const multer = require('multer');
-const fs = require('fs');
 const http = require('http');
 const socketIo = require('socket.io');
 const turf = require('@turf/turf');
-const cloudinary = require('cloudinary').v2;
-const { CloudinaryStorage } = require('multer-storage-cloudinary');
 
-
-// Load environment variables
+// Load environment variables before importing local modules
 dotenv.config();
+
+const connectDB = require('./config/database');
+const { cloudinary, upload, documentUpload, imageUpload } = require('./config/upload');
+const { adminAuth } = require('./middleware/auth');
+const { errorHandler } = require('./middleware/errorHandler');
+const { sendEmail } = require('./services/email');
+const {
+  Admin,
+  Inventory,
+  Reservation,
+  Shipment,
+  Document,
+  Analytics,
+  Payment,
+  Financing,
+  PaymentMethod,
+  CustomerInfo,
+  VehicleMake
+} = require('./models');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'moving too fast cant keep up';
+const JWT_SECRET = process.env.JWT_SECRET;
+const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
 
-// ============================================================
-// BASE URL CONFIGURATION
-// ============================================================
-const BASE_URL = process.env.BASE_URL || 'http://${BASE_URL}';
+if (!JWT_SECRET) {
+  console.error('❌ JWT_SECRET environment variable is not set.');
+  process.exit(1);
+}
 
 // ============================================================
 // MONGODB CONNECTION
 // ============================================================
-mongoose.connect(process.env.MONGODB_URI || 'mongodb+srv://<username>:<password>@<cluster>.mongodb.net/lonestarautos?retryWrites=true&w=majority&appName=Cluster0')
-  .then(() => console.log('✅ MongoDB Connected Successfully'))
-  .catch(err => console.error('❌ MongoDB Connection Error:', err));
+connectDB();
 
-  // ============================================================
-// SAFE SAVE FUNCTION - Handles version conflicts
+// ============================================================
+// SAFE SAVE FUNCTION - Handles optimistic concurrency conflicts
 // ============================================================
 async function safeSaveShipment(shipment, retries = 3) {
   for (let i = 0; i < retries; i++) {
-      try {
-          await shipment.save();
-          return true;
-      } catch (error) {
-          if (error.name === 'VersionError' && i < retries - 1) {
-              console.log(`⚠️ Version conflict, retrying... (${i + 1}/${retries})`);
-              // Reload the document with latest version
-              await shipment.reload();
-              continue;
-          }
-          throw error;
+    try {
+      await shipment.save();
+      return true;
+    } catch (error) {
+      if (error.name === 'VersionError' && i < retries - 1) {
+        console.log(`⚠️ Version conflict, retrying... (${i + 1}/${retries})`);
+        await shipment.reload();
+        continue;
       }
+      throw error;
+    }
   }
   return false;
 }
 
-  // ============================================================
-// GLOBAL VARIABLES FOR WEBSOCKET - ADD THIS SECTION
 // ============================================================
-const activeSessions = new Map();      // Track active WebSocket sessions
-const simulationIntervals = new Map(); // Track running simulations
+// GLOBAL STATE FOR REAL-TIME WEBSOCKET TRACKING
+// ============================================================
+const activeSessions = new Map();
+const simulationIntervals = new Map();
 
 // ============================================================
 // MIDDLEWARE
@@ -74,580 +87,16 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use(express.static(path.join(__dirname, '../client')));
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
-// ============================================================
-// FILE UPLOAD CONFIGURATION
-// ============================================================
-const uploadDir = path.join(__dirname, '../uploads');
-if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + '-' + file.originalname);
-  }
-});
-
-const upload = multer({ 
-  storage, 
-  limits: { fileSize: 10 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => {
-    const allowedTypes = /jpeg|jpg|png|gif|webp|pdf|doc|docx/;
-    const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-    const mimetype = allowedTypes.test(file.mimetype);
-    if (mimetype && extname) return cb(null, true);
-    cb(new Error('Only images and documents are allowed'));
-  }
-});
-
-// Configure Cloudinary
-cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET
+// Health check endpoint for monitoring and container orchestration
+app.get('/api/health', (req, res) => {
+  const dbStates = ['disconnected', 'connected', 'connecting', 'disconnecting'];
+  res.json({
+    status: 'ok',
+    uptime: Math.floor(process.uptime()),
+    timestamp: new Date().toISOString(),
+    database: dbStates[mongoose.connection.readyState] || 'unknown'
   });
-  
-  // Configure Cloudinary storage for vehicle images
-  const cloudinaryStorage = new CloudinaryStorage({
-    cloudinary: cloudinary,
-    params: {
-      folder: 'lonestarautos/vehicles',
-      allowed_formats: ['jpg', 'jpeg', 'png', 'gif', 'webp'],
-      transformation: [{ width: 1200, height: 800, crop: 'limit' }]
-    }
-  });
-  
-  // Keep multer diskStorage for documents (PDF, DOC, etc.)
-  // Keep your existing upload variable for documents
-  const documentUpload = multer({ 
-    storage: multer.diskStorage({
-      destination: (req, file, cb) => cb(null, uploadDir),
-      filename: (req, file, cb) => {
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        cb(null, uniqueSuffix + '-' + file.originalname);
-      }
-    }),
-    limits: { fileSize: 10 * 1024 * 1024 },
-    fileFilter: (req, file, cb) => {
-      const allowedTypes = /jpeg|jpg|png|gif|webp|pdf|doc|docx/;
-      const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-      const mimetype = allowedTypes.test(file.mimetype);
-      if (mimetype && extname) return cb(null, true);
-      cb(new Error('Only images and documents are allowed'));
-    }
-  });
-  
-
-// For vehicle images - handles multiple files with field name 'images'
-const imageUpload = multer({ 
-    storage: cloudinaryStorage,
-    limits: { fileSize: 10 * 1024 * 1024, files: 20 }, // Max 20 files
-    fileFilter: (req, file, cb) => {
-        const allowedTypes = /jpeg|jpg|png|gif|webp/;
-        const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-        const mimetype = allowedTypes.test(file.mimetype);
-        if (mimetype && extname) {
-            return cb(null, true);
-        }
-        cb(new Error('Only image files are allowed'));
-    }
-}).array('images', 20); // ← CRITICAL: 'images' must match form field name
-
-
-
-
-// ============================================================
-// SEND EMAIL FUNCTION - RESEND VERSION
-// ============================================================
-
-const { Resend } = require('resend');
-
-// Initialize Resend with API key
-const resend = new Resend(process.env.RESEND_API_KEY);
-const MAIL_FROM = process.env.EMAIL_FROM || "Lonestar Autos <no_reply_lonestarautos@ripplexvault.link>";
-
-// Check if email is configured
-const isEmailConfigured = process.env.RESEND_API_KEY && 
-                          process.env.RESEND_API_KEY !== 're_xxxx' &&
-                          process.env.RESEND_API_KEY.startsWith('re_');
-
-if (isEmailConfigured) {
-    console.log('✅ Resend email system configured');
-    console.log(`📧 Sending from: ${MAIL_FROM}`);
-} else {
-    console.log('⚠️ Resend API key not configured. Using simulation mode.');
-    console.log('   Add RESEND_API_KEY to .env file to enable emails');
-}
-
-async function sendEmail(to, subject, htmlContent) {
-    if (!isEmailConfigured) {
-        console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-        console.log('📧 [EMAIL SIMULATION]');
-        console.log(`   To: ${to}`);
-        console.log(`   Subject: ${subject}`);
-        console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-        return true;
-    }
-    
-    try {
-        const { data, error } = await resend.emails.send({
-            from: MAIL_FROM,
-            to: [to],
-            subject: subject,
-            html: htmlContent,
-            reply_to: "lonestarautos1@outlook.com"
-        });
-        
-        if (error) {
-            console.error('❌ Resend error:', error);
-            return false;
-        }
-        
-        console.log(`✅ Email sent to ${to}: ${data?.id}`);
-        return true;
-    } catch (error) {
-        console.error('❌ Email send failed:', error.message);
-        return false;
-    }
-}
-
-// ============================================================
-// DATABASE SCHEMAS / MODELS
-// ============================================================
-
-// 1. ADMIN SCHEMA
-const adminSchema = new mongoose.Schema({
-  email: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
-  name: { type: String },
-  role: { type: String, enum: ['super_admin', 'admin', 'manager'], default: 'admin' },
-  isActive: { type: Boolean, default: true },
-  lastLogin: Date,
-  createdAt: { type: Date, default: Date.now }
 });
-
-// 2. INVENTORY SCHEMA (Vehicles for Sale)
-const inventorySchema = new mongoose.Schema({
-  title: { type: String, required: true },
-  price: { type: Number, required: true },
-  downPayment: { type: Number, default: 0 },
-  year: { type: Number, required: true },
-  mileage: { type: String, required: true },
-  engine: { type: String, required: true },
-  make: { type: String, required: true },
-  model: { type: String, required: true },
-  color: { type: String, required: true },
-  transmission: { type: String, default: 'Automatic' },
-  fuelType: { type: String, default: 'Gasoline' },
-  drivetrain: { type: String, default: 'AWD' },
-  horsepower: { type: String },
-  condition: { type: String, enum: ['New', 'Certified Pre-Owned', 'Used'], default: 'Certified Pre-Owned' },
-  status: { type: String, enum: ['Available', 'Sold', 'Reserved'], default: 'Available' },
-  images: [{ type: String }],
-  featured: { type: Boolean, default: false },
-  description: { type: String },
-  features: [{ type: String }],
-  createdAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
-});
-
-// 3. RESERVATION SCHEMA
-const reservationSchema = new mongoose.Schema({
-  reservationNumber: { type: String, required: true, unique: true },
-  vehicleId: { type: mongoose.Schema.Types.ObjectId, ref: 'Inventory', required: true },
-  vehicleInfo: {
-    title: String,
-    make: String,
-    model: String,
-    year: Number,
-    price: Number
-  },
-  customerInfo: {
-    name: { type: String, required: true },
-    email: { type: String, required: true },
-    phone: { type: String, required: true },
-    address: { type: String, required: true }
-  },
-  downPayment: { type: Number, required: true },
-  totalPrice: { type: Number, required: true },
-  remainingBalance: { type: Number, required: true },
-  paymentStatus: {
-    type: String,
-    enum: ['pending', 'paid', 'failed', 'refunded'],
-    default: 'pending'
-  },
-  paymentMethod: String,
-  paymentId: String,
-  status: {
-    type: String,
-    enum: ['pending', 'confirmed', 'completed', 'cancelled', 'expired'],
-    default: 'pending'
-  },
-  deliveryDate: Date,
-  notes: String,
-  expiresAt: { type: Date, default: () => new Date(+new Date() + 7 * 24 * 60 * 60 * 1000) },
-  createdAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
-});
-
-// 4. SHIPMENT SCHEMA - REAL TRACKING VERSION
-const shipmentSchema = new mongoose.Schema({
-  trackingNumber: { type: String, required: true, unique: true },
-  customerInfo: { name: String, email: String, phone: String },
-  vehicleInfo: { make: String, model: String, year: Number, color: String },
-  pickupLocation: {
-      address: String, city: String, state: String, zipCode: String,
-      coordinates: { lat: Number, lng: Number }
-  },
-  deliveryLocation: {
-      address: String, city: String, state: String, zipCode: String,
-      coordinates: { lat: Number, lng: Number }
-  },
-  // HIGHWAY ROUTE DATA (actual road path)
-  route: {
-      points: [{ lat: Number, lng: Number }],
-      totalDistance: Number,
-      majorCities: [String],
-      highways: [String]
-  },
-  // REAL-TIME TRACKING DATA
-  tracking: {
-      isActive: { type: Boolean, default: false },
-      startTime: Date,
-      estimatedArrival: Date,
-      totalDuration: Number,
-      progress: { type: Number, default: 0 },
-      currentPosition: { lat: Number, lng: Number, address: String, lastUpdated: Date },
-      distanceRemaining: Number,
-      timeRemaining: Number,
-      status: { type: String, enum: ['pending', 'in-transit', 'delivered', 'delayed', 'paused', 'on-hold', 'seized'], default: 'pending' },
-    // Add these new fields
-    previousStatus: String,           // Store status before seizure
-    wasActiveBeforeSeizure: { type: Boolean, default: false },
-    seizedProgress: Number,           // Store progress when seized
-    releasedAt: Date,
-    releaseReason: String,
-      // Pause tracking fields
-      pausedAt: Date,
-      pauseReason: String,
-      pausedProgress: Number,
-      pausedPosition: { lat: Number, lng: Number, address: String },
-      // Hold tracking fields
-      holdAt: Date,
-      holdReason: String,
-      holdProgress: Number,
-      // Seize tracking fields
-      seizedAt: Date,
-      seizeReason: String,
-      seizedProgress: Number,
-      // MANUAL OVERRIDE (admin can set custom location)
-      manualOverride: {
-          isActive: { type: Boolean, default: false },
-          customLat: Number,
-          customLng: Number,
-          customProgress: Number,
-          setBy: String,
-          setAt: Date,
-          reason: String
-      }
-  },
-  milestones: [{
-      name: String,
-      description: String,
-      threshold: Number, 
-      reached: { type: Boolean, default: false },
-      reachedAt: Date,
-      emailSent: { type: Boolean, default: false }
-  }],
-  history: [{
-      status: String, timestamp: Date, location: String, description: String
-  }],
-  carrierInfo: { company: String, driverName: String, driverPhone: String },
-  // FIXED: Added paused, on-hold, seized to main status enum
-  status: { type: String, enum: ['pending', 'in-transit', 'delivered', 'delayed', 'paused', 'on-hold', 'seized'], default: 'pending' },
-  estimatedDelivery: Date,
-  actualDelivery: Date,
-  shippingCost: Number,
-  createdAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
-});
-
-
-// 5. DOCUMENT SCHEMA
-const documentSchema = new mongoose.Schema({
-  shipmentId: { type: mongoose.Schema.Types.ObjectId, ref: 'Shipment', required: true },
-  customerEmail: { type: String, required: true },
-  documentType: { type: String, enum: ['insurance', 'registration', 'bill_of_lading', 'inspection', 'other'], required: true },
-  fileName: String,
-  fileUrl: String,
-  fileSize: Number,
-  mimeType: String,
-  status: { type: String, enum: ['pending', 'verified', 'rejected'], default: 'pending' },
-  uploadedAt: { type: Date, default: Date.now },
-  verifiedAt: Date,
-  verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
-  notes: String
-});
-
-// 6. ANALYTICS SCHEMA
-const analyticsSchema = new mongoose.Schema({
-  date: { type: Date, default: Date.now },
-  metrics: {
-    totalSales: { type: Number, default: 0 },
-    totalRevenue: { type: Number, default: 0 },
-    activeShipments: { type: Number, default: 0 },
-    completedShipments: { type: Number, default: 0 },
-    averageDeliveryTime: { type: Number, default: 0 },
-    customerSatisfaction: { type: Number, default: 0 }
-  },
-  dailyStats: {
-    views: { type: Number, default: 0 },
-    inquiries: { type: Number, default: 0 },
-    sales: { type: Number, default: 0 }
-  }
-});
-
-// 7. PAYMENT SCHEMA - FIXED ENUM VALUES
-const paymentSchema = new mongoose.Schema({
-    paymentId: { type: String, required: true, unique: true },
-    reservationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Reservation' },
-    vehicleId: { type: mongoose.Schema.Types.ObjectId, ref: 'Inventory', required: true },
-    vehicleInfo: {
-      title: String,
-      make: String,
-      model: String,
-      year: Number,
-      price: Number,
-      images: [String]
-    },
-    customerInfo: {
-      name: { type: String, required: true },
-      email: { type: String, required: true },
-      phone: { type: String, required: true },
-      address: { type: String, required: true }
-    },
-    deliveryDetails: {
-      vehicleType: String,
-      distance: Number,
-      shippingCost: Number,
-      preferredDate: Date,
-      preferredTime: String,
-      specialInstructions: String
-    },
-    paymentType: {
-      type: String,
-      enum: ['down_payment', 'full_payment', 'wire_transfer'],
-      required: true
-    },
-    paymentMethod: {
-      type: String,
-      enum: ['paypal', 'venmo', 'cashapp', 'wire_transfer', 'card', 'unknown'],
-      required: true,
-      default: 'unknown'
-    },
-    amount: { type: Number, required: true },
-    totalPrice: { type: Number, required: true },
-    remainingBalance: { type: Number, default: 0 },
-    status: {
-      type: String,
-      enum: ['pending', 'approved', 'rejected', 'failed'],
-      default: 'pending'
-    },
-    rejectionReason: String,
-    approvedAt: Date,
-    rejectedAt: Date,
-    adminNotes: String,
-    createdAt: { type: Date, default: Date.now },
-    updatedAt: { type: Date, default: Date.now }
-  });
-  
-  // 8. FINANCING REQUEST SCHEMA
-  const financingSchema = new mongoose.Schema({
-    requestId: { type: String, required: true, unique: true },
-    vehicleId: { type: mongoose.Schema.Types.ObjectId, ref: 'Inventory', required: true },
-    vehicleInfo: {
-      title: String,
-      make: String,
-      model: String,
-      year: Number,
-      price: Number
-    },
-    customerInfo: {
-      name: { type: String, required: true },
-      email: { type: String, required: true },
-      phone: { type: String, required: true },
-      dob: { type: Date, required: true },
-      ssn: { type: String, required: true },
-      address: { type: String, required: true }
-    },
-    financialInfo: {
-      annualIncome: { type: Number, required: true },
-      employer: String,
-      yearsEmployed: Number,
-      creditScore: String,
-      monthlyHousing: Number
-    },
-    status: {
-      type: String,
-      enum: ['pending', 'approved', 'rejected', 'in_review'],
-      default: 'pending'
-    },
-    rejectionReason: String,
-    approvedAt: Date,
-    approvedAmount: Number,
-    approvedTerms: String,
-    adminNotes: String,
-    createdAt: { type: Date, default: Date.now },
-    updatedAt: { type: Date, default: Date.now }
-  });
-  
-// 9. PAYMENT METHOD SCHEMA - Dynamic payment details
-const paymentMethodSchema = new mongoose.Schema({
-    name: { 
-      type: String, 
-      required: true, 
-      enum: ['venmo', 'cashapp', 'paypal', 'wire_transfer', 'bank_transfer'],
-      unique: true 
-    },
-    displayName: { type: String, required: true }, // "Venmo", "Cash App", "PayPal"
-    accountDetails: {
-      username: String,
-      email: String,
-      phone: String,
-      accountNumber: String,
-      accountName: String,      
-      routingNumber: String,
-      bankName: String,
-      swiftCode: String,
-      qrCodeUrl: String,
-      instructions: String
-    },
-    isActive: { type: Boolean, default: true },
-    isSuspended: { type: Boolean, default: false },  // ← NEW FIELD
-    displayOrder: { type: Number, default: 0 },
-    icon: { type: String, default: '' },
-    imageUrl: { type: String, default: '' }, 
-    color: { type: String, default: '#c41e3a' },
-    createdAt: { type: Date, default: Date.now },
-    updatedAt: { type: Date, default: Date.now }
-  });
-
-  // 9. CUSTOMER INFO SCHEMA - Texas Law Compliance
-const customerInfoSchema = new mongoose.Schema({
-    saleId: { type: String, required: true, unique: true },
-    paymentId: { type: String, required: true },
-    vehicleId: { type: mongoose.Schema.Types.ObjectId, ref: 'Inventory', required: true },
-    trackingNumber: { type: String },
-    
-    // Customer Personal Information
-    customerName: { type: String, required: true },
-    customerEmail: { type: String, required: true },
-    customerPhone: { type: String, required: true },
-    customerAddress: { type: String, required: true },
-    customerCity: { type: String, required: true },
-    customerState: { type: String, required: true },
-    customerZip: { type: String, required: true },
-    
-    // Identification
-    driversLicenseNumber: { type: String, required: true },
-    driversLicenseState: { type: String, required: true, default: 'TX' },
-    dateOfBirth: { type: Date, required: true },
-    
-    // Vehicle Information
-    vehicleMake: { type: String, required: true },
-    vehicleModel: { type: String, required: true },
-    vehicleYear: { type: Number, required: true },
-    vehiclePrice: { type: Number, required: true },
-    downPayment: { type: Number, required: true },
-    remainingBalance: { type: Number, required: true },
-    
-    // Document URLs (stored in Cloudinary)
-    photoIdFrontUrl: { type: String, required: true },
-    photoIdBackUrl: { type: String, required: true },
-    
-    // Compliance Status
-    odometerDisclosureSigned: { type: Boolean, default: false },
-    salesContractSigned: { type: Boolean, default: false },
-    documentsSentAt: Date,
-    documentsSignedAt: Date,
-    
-    // Federal Compliance (for cash over $10,000)
-    tinProvided: { type: Boolean, default: false },
-    tinValue: { type: String },
-    form8300Filed: { type: Boolean, default: false },
-    
-    // Metadata
-    saleDate: { type: Date, default: Date.now },
-    createdAt: { type: Date, default: Date.now },
-    updatedAt: { type: Date, default: Date.now }
-});
-
-// 10. VEHICLE MAKE SCHEMA - Dynamic makes management
-const vehicleMakeSchema = new mongoose.Schema({
-    name: { type: String, required: true, unique: true, trim: true },
-    slug: { type: String, required: true, unique: true },
-    logoUrl: { type: String },
-    country: { type: String },
-    founded: { type: Number },
-    isActive: { type: Boolean, default: true },
-    displayOrder: { type: Number, default: 0 },
-    createdAt: { type: Date, default: Date.now },
-    updatedAt: { type: Date, default: Date.now }
-});
-
-
-
-  // Create models
-const Admin = mongoose.model('Admin', adminSchema);
-const Inventory = mongoose.model('Inventory', inventorySchema);
-const Reservation = mongoose.model('Reservation', reservationSchema);
-const Shipment = mongoose.model('Shipment', shipmentSchema);
-const Document = mongoose.model('Document', documentSchema);
-const Analytics = mongoose.model('Analytics', analyticsSchema);
-const Payment = mongoose.model('Payment', paymentSchema);
-const Financing = mongoose.model('Financing', financingSchema)
-const PaymentMethod = mongoose.model('PaymentMethod', paymentMethodSchema);
-const CustomerInfo = mongoose.model('CustomerInfo', customerInfoSchema);
-const VehicleMake = mongoose.model('VehicleMake', vehicleMakeSchema);
-
-
-
-// ============================================================
-// ENHANCED EMAIL FUNCTIONS WITH RESEND
-// ============================================================
-
-async function sendEmail(to, subject, htmlContent) {
-    // Check if Resend is configured
-    if (!process.env.RESEND_API_KEY) {
-        console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-        console.log('📧 [EMAIL SIMULATION]');
-        console.log(`   To: ${to}`);
-        console.log(`   Subject: ${subject}`);
-        console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-        return true;
-    }
-    
-    try {
-        const { data, error } = await resend.emails.send({
-            from: MAIL_FROM,
-            to: [to],
-            subject: subject,
-            html: htmlContent,
-            reply_to: "lonestarautos1@outlook.com"
-        });
-        
-        if (error) {
-            console.error('❌ Resend error:', error);
-            return false;
-        }
-        
-        console.log(`✅ Email sent to ${to}: ${data?.id}`);
-        return true;
-    } catch (error) {
-        console.error('❌ Email send failed:', error.message);
-        return false;
-    }
-}
 
 // ============================================================
 // PROFESSIONAL PAYMENT NOTIFICATION EMAIL - PREMIUM VERSION
@@ -909,7 +358,7 @@ async function sendPaymentNotificationEmail(to, payment, status, reason = null) 
 }
 
 async function sendAdminPaymentNotification(payment) {
-    const adminEmail = process.env.ADMIN_EMAIL || 'henryrobert1840@gmail.com';
+    const adminEmail = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
     const htmlContent = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>New Payment Request</title><style>body{font-family:Arial,sans-serif;background:#f5f7fa;margin:0;padding:20px;}.container{max-width:600px;margin:0 auto;background:white;border-radius:16px;overflow:hidden;}.header{background:linear-gradient(135deg,#c41e3a,#1e3a8a);padding:20px;text-align:center;color:white;}.content{padding:20px;}.detail-row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #e2e8f0;}</style></head><body><div class="container"><div class="header"><h2>New Payment Request</h2></div><div class="content"><div class="detail-row"><strong>Payment ID:</strong> <span>${payment.paymentId}</span></div><div class="detail-row"><strong>Customer:</strong> <span>${payment.customerInfo.name}</span></div><div class="detail-row"><strong>Email:</strong> <span>${payment.customerInfo.email}</span></div><div class="detail-row"><strong>Amount:</strong> <span>$${payment.amount.toLocaleString()}</span></div><div class="detail-row"><strong>Vehicle:</strong> <span>${payment.vehicleInfo.title}</span></div></div></div></body></html>`;
     return await sendEmail(adminEmail, `New Payment Request: ${payment.paymentId}`, htmlContent);
 }
@@ -933,7 +382,7 @@ async function sendFinancingNotificationEmail(to, financing, status, data = {}) 
 }
 
 async function sendAdminFinancingNotification(financing) {
-    const adminEmail = process.env.ADMIN_EMAIL || 'henryrobert1840@gmail.com';
+    const adminEmail = process.env.ADMIN_EMAIL || process.env.EMAIL_USER;
     const htmlContent = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>New Financing Request</title><style>body{font-family:Arial,sans-serif;background:#f5f7fa;margin:0;padding:20px;}.container{max-width:600px;margin:0 auto;background:white;border-radius:16px;overflow:hidden;}.header{background:linear-gradient(135deg,#c41e3a,#1e3a8a);padding:20px;text-align:center;color:white;}.content{padding:20px;}.detail-row{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #e2e8f0;}</style></head><body><div class="container"><div class="header"><h2>New Financing Request</h2></div><div class="content"><div class="detail-row"><strong>Request ID:</strong> <span>${financing.requestId}</span></div><div class="detail-row"><strong>Customer:</strong> <span>${financing.customerInfo.name}</span></div><div class="detail-row"><strong>Email:</strong> <span>${financing.customerInfo.email}</span></div><div class="detail-row"><strong>Annual Income:</strong> <span>$${financing.financialInfo.annualIncome?.toLocaleString()}</span></div><div class="detail-row"><strong>Vehicle:</strong> <span>${financing.vehicleInfo.title}</span></div></div></div></body></html>`;
     return await sendEmail(adminEmail, `New Financing Request: ${financing.requestId}`, htmlContent);
 }
@@ -2590,43 +2039,35 @@ class GPSSimulationEngine {
 
 
 // ============================================================
-// ADMIN AUTHENTICATION
-// ============================================================
-const adminAuth = async (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Access denied. No token provided.' });
-  const token = authHeader.split(' ')[1];
-  if (!token) return res.status(401).json({ error: 'Access denied. Invalid token format.' });
-  try {
-    const verified = jwt.verify(token, JWT_SECRET);
-    if (verified.role !== 'admin' && verified.role !== 'super_admin') return res.status(403).json({ error: 'Not authorized. Admin access required.' });
-    req.admin = verified;
-    next();
-  } catch (error) {
-    return res.status(401).json({ error: 'Invalid or expired token. Please login again.' });
-  }
-};
-
-// ============================================================
 // ADMIN LOGIN
 // ============================================================
 app.post('/api/admin/login', async (req, res) => {
   const { email, password } = req.body;
-  if (email === 'henryrobert1840@gmail.com' && password === '<redacted>') {
-    const token = jwt.sign({ email, role: 'admin', name: 'Super Administrator' }, JWT_SECRET, { expiresIn: '24h' });
-    return res.json({ token, admin: { email, name: 'Super Administrator', role: 'admin' } });
+
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email and password are required' });
   }
+
   try {
-    const admin = await Admin.findOne({ email, isActive: true });
+    const admin = await Admin.findOne({ email: email.toLowerCase().trim(), isActive: true });
     if (!admin) return res.status(401).json({ error: 'Invalid credentials' });
+
     const isValid = await bcrypt.compare(password, admin.password);
     if (!isValid) return res.status(401).json({ error: 'Invalid credentials' });
+
     admin.lastLogin = new Date();
     await admin.save();
-    const token = jwt.sign({ email: admin.email, role: admin.role, id: admin._id, name: admin.name }, JWT_SECRET, { expiresIn: '24h' });
+
+    const token = jwt.sign(
+      { email: admin.email, role: admin.role, id: admin._id, name: admin.name },
+      JWT_SECRET,
+      { expiresIn: '24h' }
+    );
+
     res.json({ token, admin: { email: admin.email, name: admin.name, role: admin.role } });
   } catch (error) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('Admin login error:', error.message);
+    res.status(500).json({ error: 'Authentication service error' });
   }
 });
 
@@ -5085,38 +4526,29 @@ app.get('/api/admin/analytics', adminAuth, async (req, res) => {
   }
 });
 
-// DEBUG: Check what data exists
-app.get('/api/admin/debug-payments', adminAuth, async (req, res) => {
-    try {
-        const payments = await Payment.find().sort({ createdAt: -1 }).limit(5);
-        
-        res.json({
-            paymentCount: payments.length,
-            payments: payments.map(p => ({
-                paymentId: p.paymentId,
-                status: p.status,
-                customerName: p.customerInfo?.name,
-                hasCustomerInfo: !!p.customerInfo,
-                customerInfoKeys: p.customerInfo ? Object.keys(p.customerInfo) : [],
-                createdAt: p.createdAt
-            }))
-        });
-    } catch (error) {
-        res.status(500).json({ error: error.message });
-    }
-});
-
-
 // ============================================================
-// INITIAL ADMIN CREATION
+// INITIAL ADMIN SEEDING (env-driven)
 // ============================================================
 async function createInitialAdmin() {
-  const existingAdmin = await Admin.findOne({ email: 'henryrobert1840@gmail.com' });
-  if (!existingAdmin) {
-    const hashedPassword = await bcrypt.hash('<redacted>', 10);
-    const admin = new Admin({ email: 'henryrobert1840@gmail.com', password: hashedPassword, name: 'Super Administrator', role: 'super_admin' });
-    await admin.save();
-    console.log('✅ Initial admin created in database');
+  const adminEmail = process.env.ADMIN_EMAIL;
+  const adminPassword = process.env.ADMIN_PASSWORD;
+
+  if (!adminEmail || !adminPassword) return;
+
+  try {
+    const existingAdmin = await Admin.findOne({ email: adminEmail.toLowerCase().trim() });
+    if (!existingAdmin) {
+      const hashedPassword = await bcrypt.hash(adminPassword, 10);
+      await Admin.create({
+        email: adminEmail.toLowerCase().trim(),
+        password: hashedPassword,
+        name: 'Super Administrator',
+        role: 'super_admin'
+      });
+      console.log('✅ Initial admin account seeded from environment configuration');
+    }
+  } catch (error) {
+    console.error('❌ Failed to seed initial admin:', error.message);
   }
 }
 createInitialAdmin();
@@ -5134,6 +4566,9 @@ app.get('/car-details', (req, res) => res.sendFile(path.join(__dirname, '../clie
 app.get('/checkout', (req, res) => res.sendFile(path.join(__dirname, '../client/checkout.html')));
 app.get('/reservation-success', (req, res) => res.sendFile(path.join(__dirname, '../client/reservation-success.html')));
 app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, '../admin/index.html')));
+
+// Global error handler
+app.use(errorHandler);
 
 
 
@@ -5228,13 +4663,26 @@ function sendRealtimeUpdate(socket, shipment) {
 
 // Start server
 server.listen(PORT, () => {
-    console.log('\n========================================');
-    console.log('🚀 LONESTAR AUTOS SERVER RUNNING');
-    console.log('========================================');
-    console.log(`📍 Server: http://localhost:${PORT}`);
-    console.log(`🔧 Admin: http://localhost:${PORT}/admin`);
-    console.log(`🔑 Login: henryrobert1840@gmail.com / <redacted>`);
-    console.log(`📡 WebSocket: ws://localhost:${PORT}`);
-    console.log(`🛰️ Tracking: http://localhost:${PORT}/track`);
-    console.log('========================================\n');
+  console.log('\n========================================');
+  console.log('🚀 LONESTAR AUTOS SERVER RUNNING');
+  console.log('========================================');
+  console.log(`📍 Server:    http://localhost:${PORT}`);
+  console.log(`🔧 Admin:     http://localhost:${PORT}/admin`);
+  console.log(`🛰️  Tracking:  http://localhost:${PORT}/track`);
+  console.log(`📡 WebSocket: ws://localhost:${PORT}`);
+  console.log(`💚 Health:    http://localhost:${PORT}/api/health`);
+  console.log('========================================\n');
 });
+
+// Graceful shutdown
+function shutdown(signal) {
+  console.log(`\n${signal} received — shutting down gracefully...`);
+  server.close(async () => {
+    await mongoose.connection.close();
+    console.log('✅ Server and database connections closed.');
+    process.exit(0);
+  });
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
